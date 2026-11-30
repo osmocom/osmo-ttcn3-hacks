@@ -374,6 +374,50 @@ private altstep as_s1ap_handle_ERABSetupRequest_Attach_Accept() runs on ConnHdlr
 	}
 }
 
+altstep as_s1ap_handle_ERABModifyRequest_ModifyBearerCtxReq(boolean reply_success := true) runs on ConnHdlr {
+	var S1AP_PDU rx_msg;
+	var PDU_NAS_EPS rx_nas;
+	[] S1AP.receive((tr_S1AP_RABModifyReq(g_pars.ue_pars.mme_ue_id,
+					      g_pars.ue_pars.enb_ue_id,
+					      max_br := omit),
+			tr_S1AP_RABModifyReq(g_pars.ue_pars.mme_ue_id,
+					     g_pars.ue_pars.enb_ue_id,
+					     max_br := ?))) -> value rx_msg {
+		var template (value) E_RAB_ID rab_id := 5;
+
+		S1AP.receive(tr_NAS_ModifyEpsBearCtxReq()) -> value rx_nas;
+
+		if (reply_success) {
+			var template (value) PDU_NAS_EPS nas_esm;
+			var template (omit) E_RABModifyListBearerModRes rab_modified_items;
+
+			rab_modified_items :=
+				ts_E_RABModifyListBearerModRes(ts_E_RABModifyItemBearerModRes(rab_id := rab_id))
+			S1AP.send(ts_S1AP_RABModifyRsp(g_pars.ue_pars.mme_ue_id,
+						       g_pars.ue_pars.enb_ue_id,
+						       rab_modified_items := rab_modified_items,
+						       rab_failed_items := omit));
+
+			nas_esm := ts_NAS_ActDefEpsBearCtxAcc(bearer_id := int2bit(g_pars.ue_pars.bearer.ebi, 4),
+							      proc_tid := int2bit(1,8));
+			S1AP.send(nas_esm);
+		} else {
+			var template (omit) E_RABList rab_failed_items;
+
+			rab_failed_items :=
+				ts_E_RABList(ts_E_RABItem(rab_id := rab_id,
+							  cause := {radioNetwork := reduce_load_in_serving_cell}));
+			S1AP.send(ts_S1AP_RABModifyRsp(g_pars.ue_pars.mme_ue_id,
+						       g_pars.ue_pars.enb_ue_id,
+						       rab_modified_items := omit,
+						       rab_failed_items := rab_failed_items));
+		}
+		}
+	[] S1AP.receive(PDU_NAS_EPS:?) -> value rx_nas {
+		Misc_Helpers.f_shutdown(__BFILE__, __LINE__, fail, log2str("Rx Unexpected NAS PDU msg: ", rx_nas));
+	}
+}
+
 altstep as_s1ap_handle_IntialCtxSetupReq_TAU_Accept() runs on ConnHdlr {
 	var S1AP_PDU rx_msg;
 	var PDU_NAS_EPS rx_nas;
@@ -670,6 +714,51 @@ altstep as_GTP2C_DeleteSession_success(template Indication ind_flags := *) runs 
 		GTP2.send(ts_GTP2C_DeleteSessionResp(g_pars.ue_pars.s11_teic_remote,
 						     rx_msg.sequenceNumber,
 						     Request_accepted));
+		setverdict(pass);
+	}
+	[] GTP2.receive {
+		Misc_Helpers.f_shutdown(__BFILE__, __LINE__, fail,
+			log2str("Unexpected GTPv2/S11 message from MME"));
+	}
+}
+
+function f_GTP2C_tx_UpdateBearerRequest()
+runs on ConnHdlr {
+	var uint16_t gtpc_seq_nr := f_rnd_int(65535);
+	var template (value) GTPv2_Types.TrafficFlowTemplateV flow;
+	var template (value) BearerContextGrouped bctx;
+	var template (value) PDU_GTPCv2 upd_req;
+
+	flow := ts_GTP2C_TrafficFlowTemplateV_U_CreateAddReplaceTFT(numberOfPacketFilters := 1,
+								    operationCodeTFT := '011'B, /* Add packet filters to existing TFT */
+								    packetFilterList_CreateAddReplaceTFT := {
+									ts_GTP2C_PacketFilter(identifier := ts_PacketFilterIdentifier(identifier := '0100'B,
+																      direction := '01'B),
+											      evaluationPrecedence := '1C'O,
+											      contents := '3011100a13eb85ffffffff11ac170642ffffffff50a00c40c370'O)
+								    })
+	bctx := ts_GTP2C_BcGrouped(ts_GTP2C_BcContextIE(ebi := g_pars.ue_pars.bearer.ebi,
+							ePS_Bearer_TFT := ts_GTPC2_EPS_BearerLevel_TFT(trafficFlowTemplateValue := flow),
+							qos := ts_GTP2C_BearerQos(qci := '01'O,
+										  max_br_ul := 44,
+										  max_br_dl := 31,
+										  g_br_ul := 44,
+										  g_br_dl := 31,
+										  prio_lvl := '0010'B,
+										  pe_vuln := '0'B,
+										  pe_capa := '0'B)));
+	upd_req := ts_GTP2C_UpdateBearerRequest(d_teid := g_pars.ue_pars.s11_teic_remote,
+						seq := int2oct(gtpc_seq_nr, 3),
+						bearerContextGrouped := { bctx },
+						apn_ambr := ts_GTP2C_Ambr(102400, 102400));
+	GTP2.send(upd_req);
+}
+
+altstep as_GTP2C_UpdateBearerResp(template (present) GTP2C_Cause cause := Request_accepted) runs on ConnHdlr {
+	var PDU_GTPCv2 rx_msg;
+
+	[] GTP2.receive(tr_GTP2C_UpdateBearerResp(g_pars.ue_pars.s11_teic_local,
+						  cause := cause)) -> value rx_msg {
 		setverdict(pass);
 	}
 	[] GTP2.receive {
